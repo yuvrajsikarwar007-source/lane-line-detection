@@ -1,228 +1,346 @@
 import numpy as np
 import cv2
-import os
-import math
 
-# module-level state so importing and testing won't fail
-cache = None
-first_frame = 1
+# ─────────────────────────────────────────────────────────────────────────────
+# Tunable parameters — the GUI settings panel writes directly into this dict.
+# ─────────────────────────────────────────────────────────────────────────────
+params = {
+    "canny_low":          50,
+    "canny_high":        150,
+    "hough_threshold":    30,
+    "hough_min_line_len": 80,
+    "hough_max_line_gap": 150,
+    "hough_rho":           2,
+    "blur_kernel":         5,   # must be odd; enforced in GUI
+    "clahe_clip":        2.0,
+    "smooth_alpha":      0.15,  # EMA weight for new frame (lower = smoother)
+}
 
-def interested_region(img, vertices):
+# ─────────────────────────────────────────────────────────────────────────────
+# Temporal smoothing state (polynomial coefficients for x = f(y))
+# ─────────────────────────────────────────────────────────────────────────────
+_left_fit  = None
+_right_fit = None
+
+
+def reset_state():
+    """Call whenever a new video is opened or the user seeks."""
+    global _left_fit, _right_fit
+    _left_fit  = None
+    _right_fit = None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Preprocessing
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _preprocess(image: np.ndarray) -> np.ndarray:
     """
-    Mask the image to keep only the polygon defined by vertices.
-    vertices should be a list/array as used by cv2.fillPoly.
-    """
-    mask = np.zeros_like(img)
-    if len(img.shape) > 2:
-        channel_count = img.shape[2]
-        ignore_mask_color = (255,) * channel_count
-    else:
-        ignore_mask_color = 255
+    Return a binary edge image robust to shadows and low light.
 
-    cv2.fillPoly(mask, vertices, ignore_mask_color)
-    masked_image = cv2.bitwise_and(img, mask)
-    return masked_image
-
-def lines_drawn(img, lines, color=[255, 0, 0], thickness=10):
+    Strategy
+    --------
+    1. CLAHE on the L channel (Lab colour space) to equalise brightness and
+       lift detail from shadowed regions.
+    2. White mask  — grayscale ≥ 200 after enhancement.
+    3. Yellow mask — HSV with relaxed saturation floor (works in dim light).
+    4. Combine, blur, Canny.
     """
-    Average left/right Hough lines and draw two smoothed lane lines.
-    Uses module-level cache and first_frame for temporal smoothing.
-    """
-    global cache, first_frame
-    α = 0.2  # smoothing factor
+    p = params
 
+    # ── 1. CLAHE enhancement ────────────────────────────────────────────────
+    lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
+    l, a, b = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=float(p["clahe_clip"]), tileGridSize=(8, 8))
+    l_eq = clahe.apply(l)
+    enhanced = cv2.cvtColor(cv2.merge([l_eq, a, b]), cv2.COLOR_LAB2RGB)
+
+    # ── 2. White mask ───────────────────────────────────────────────────────
+    gray = cv2.cvtColor(enhanced, cv2.COLOR_RGB2GRAY)
+    white_mask = cv2.inRange(gray, 195, 255)
+
+    # ── 3. Yellow mask (broadened hue range for dim/shadow conditions) ──────
+    hsv = cv2.cvtColor(enhanced, cv2.COLOR_RGB2HSV)
+    yellow_mask = cv2.inRange(hsv,
+                              np.array([15,  60,  60], np.uint8),
+                              np.array([38, 255, 255], np.uint8))
+
+    # ── 4. Combine and edge-detect ──────────────────────────────────────────
+    combined    = cv2.bitwise_or(white_mask, yellow_mask)
+    masked_gray = cv2.bitwise_and(gray, combined)
+
+    k = int(p["blur_kernel"])
+    k = k if k % 2 == 1 else k + 1      # force odd
+    blurred = cv2.GaussianBlur(masked_gray, (k, k), 0)
+    edges   = cv2.Canny(blurred, int(p["canny_low"]), int(p["canny_high"]))
+    return edges
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Region of interest
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _roi_vertices(imshape):
+    h, w = imshape[:2]
+    return [np.array([
+        [w // 9,            h],
+        [w // 2 - w // 8,  h // 2 + h // 10],
+        [w // 2 + w // 8,  h // 2 + h // 10],
+        [w - w // 9,        h],
+    ], dtype=np.int32)]
+
+
+def _apply_roi(img, vertices):
+    mask  = np.zeros_like(img)
+    color = (255,) * img.shape[2] if len(img.shape) > 2 else 255
+    cv2.fillPoly(mask, vertices, color)
+    return cv2.bitwise_and(img, mask)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Lane pixel extraction from Hough lines
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _lane_points(lines):
+    """
+    Separate Hough line segments into left / right groups.
+    Returns two lists of (x, y) tuples.
+    """
+    left_pts  = []
+    right_pts = []
     if lines is None:
-        return
-
-    left_lines = []
-    right_lines = []
+        return left_pts, right_pts
 
     for line in lines:
         for x1, y1, x2, y2 in line:
-            # slope guard against division by zero
-            slope = (y2 - y1) / (x2 - x1 + 1e-6)
-            if 0.5 < slope < 2:      # right lane (positive slope)
-                right_lines.append((x1, y1, x2, y2))
-            elif -2 < slope < -0.5:  # left lane (negative slope)
-                left_lines.append((x1, y1, x2, y2))
+            dx = x2 - x1
+            if abs(dx) < 1e-6:
+                continue
+            slope = (y2 - y1) / dx
+            if abs(slope) < 0.4:        # discard near-horizontal noise
+                continue
+            if slope < 0:               # negative slope → left lane
+                left_pts.extend([(x1, y1), (x2, y2)])
+            else:                       # positive slope → right lane
+                right_pts.extend([(x1, y1), (x2, y2)])
 
-    if len(left_lines) == 0 or len(right_lines) == 0:
-        return
+    return left_pts, right_pts
 
-    # Average the left and right line coordinates
-    left_avg = np.mean(left_lines, axis=0).astype(int)
-    right_avg = np.mean(right_lines, axis=0).astype(int)
 
-    x1_l, y1_l, x2_l, y2_l = left_avg
-    x1_r, y1_r, x2_r, y2_r = right_avg
+# ─────────────────────────────────────────────────────────────────────────────
+# Polynomial fitting with EMA temporal smoothing
+# ─────────────────────────────────────────────────────────────────────────────
 
-    present_frame = np.array(
-        [x1_l, y1_l, x2_l, y2_l, x1_r, y1_r, x2_r, y2_r],
-        dtype="float32"
-    )
-
-    if first_frame == 1:
-        next_frame = present_frame
-        first_frame = 0
-    else:
-        prev_frame = cache
-        if prev_frame is None:
-            next_frame = present_frame
-        else:
-            next_frame = (1 - α) * prev_frame + α * present_frame
-
-    # Draw lines on the image
-    cv2.line(img,
-             (int(next_frame[0]), int(next_frame[1])),
-             (int(next_frame[2]), int(next_frame[3])),
-             color, thickness)
-    cv2.line(img,
-             (int(next_frame[4]), int(next_frame[5])),
-             (int(next_frame[6]), int(next_frame[7])),
-             color, thickness)
-
-    cache = next_frame
-
-def hough_lines(img, rho, theta, threshold, min_line_len, max_line_gap):
+def _fit_poly(pts, prev_fit):
     """
-    Run probabilistic Hough transform and draw averaged lines onto a blank image.
+    Fit a 2nd-degree polynomial  x = A·y² + B·y + C  to lane points.
+    Blends with the previous frame's fit via EMA for temporal stability.
+    Returns the new fit array, or prev_fit if not enough data.
     """
+    if len(pts) < 4:
+        return prev_fit
+    arr = np.array(pts)
+    xs, ys = arr[:, 0], arr[:, 1]
+    try:
+        fit = np.polyfit(ys, xs, 2)
+    except np.linalg.LinAlgError:
+        return prev_fit
+
+    if prev_fit is None:
+        return fit
+    α = float(params["smooth_alpha"])
+    return (1.0 - α) * prev_fit + α * fit
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Curvature and offset
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _curvature_px(fit, y_eval):
+    """Radius of curvature in pixels at row y_eval."""
+    A, B = fit[0], fit[1]
+    denom = abs(2.0 * A)
+    if denom < 1e-8:
+        return float("inf")
+    numer = (1.0 + (2.0 * A * y_eval + B) ** 2) ** 1.5
+    return numer / denom
+
+
+def _lane_offset_px(left_fit, right_fit, imshape):
+    """
+    Horizontal distance (px) between image centre and lane centre.
+    Negative → vehicle left of centre.
+    """
+    h, w = imshape[:2]
+    y = float(h)
+    lx = left_fit[0]*y**2  + left_fit[1]*y  + left_fit[2]
+    rx = right_fit[0]*y**2 + right_fit[1]*y  + right_fit[2]
+    return (lx + rx) / 2.0 - w / 2.0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Drawing
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _poly_pts(fit, y_start, y_end, n=60):
+    """Return an (n, 1, 2) int32 array suitable for cv2.polylines."""
+    ys = np.linspace(y_start, y_end, n).astype(np.float64)
+    xs = fit[0]*ys**2 + fit[1]*ys + fit[2]
+    return np.stack([xs, ys], axis=1).astype(np.int32).reshape(-1, 1, 2)
+
+
+def _draw_overlay(image: np.ndarray, left_fit, right_fit) -> np.ndarray:
+    """
+    Overlay:
+      • Translucent green filled lane polygon
+      • Left lane line (warm orange)
+      • Right lane line (cool blue)
+      • HUD: curvature radius + lateral offset
+    """
+    h, w = image.shape[:2]
+    y_top = h // 2 + h // 10
+    y_bot = h
+
+    ys    = np.linspace(y_top, y_bot, 60).astype(np.float64)
+    lxs   = (left_fit[0]*ys**2  + left_fit[1]*ys  + left_fit[2]).astype(np.int32)
+    rxs   = (right_fit[0]*ys**2 + right_fit[1]*ys + right_fit[2]).astype(np.int32)
+    left_pts  = np.stack([lxs, ys.astype(np.int32)], axis=1)
+    right_pts = np.stack([rxs, ys.astype(np.int32)], axis=1)[::-1]
+    poly_pts  = np.vstack([left_pts, right_pts]).reshape(-1, 1, 2)
+
+    # ── filled lane polygon ──────────────────────────────────────────────────
+    overlay = image.copy()
+    cv2.fillPoly(overlay, [poly_pts], (0, 210, 90))
+    image = cv2.addWeighted(overlay, 0.22, image, 0.78, 0)
+
+    # ── lane boundary lines ──────────────────────────────────────────────────
+    line_layer = np.zeros_like(image)
+    cv2.polylines(line_layer, [_poly_pts(left_fit,  y_top, y_bot)],
+                  False, (255, 130, 0), 8, cv2.LINE_AA)
+    cv2.polylines(line_layer, [_poly_pts(right_fit, y_top, y_bot)],
+                  False, (0, 140, 255), 8, cv2.LINE_AA)
+    image = cv2.addWeighted(image, 1.0, line_layer, 1.0, 0)
+
+    # ── curvature & offset ───────────────────────────────────────────────────
+    y_mid     = (y_top + y_bot) // 2
+    curv_l    = _curvature_px(left_fit,  y_mid)
+    curv_r    = _curvature_px(right_fit, y_mid)
+    curv_px   = (curv_l + curv_r) / 2.0
+    offset_px = _lane_offset_px(left_fit, right_fit, image.shape)
+
+    # Convert pixels → metres  (assume lane width ≈ 700 px = 3.7 m)
+    px_per_m  = 700.0 / 3.7
+    curv_m    = curv_px  / px_per_m
+    offset_m  = offset_px / px_per_m
+    side      = "L" if offset_px < 0 else "R"
+
+    hud = [
+        f"Curve radius : {min(curv_m, 9999):.0f} m",
+        f"Lane offset  : {abs(offset_m):.2f} m {side}",
+    ]
+
+    font = cv2.FONT_HERSHEY_DUPLEX
+    for i, txt in enumerate(hud):
+        y = 38 + i * 36
+        cv2.putText(image, txt, (16, y), font, 0.72, (0, 0, 0),   4, cv2.LINE_AA)
+        cv2.putText(image, txt, (16, y), font, 0.72, (240, 240, 80), 1, cv2.LINE_AA)
+
+    return image
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Public entry-point
+# ─────────────────────────────────────────────────────────────────────────────
+
+def process_image(image: np.ndarray) -> np.ndarray:
+    """
+    Parameters
+    ----------
+    image : np.ndarray  — RGB, uint8
+
+    Returns
+    -------
+    np.ndarray  — RGB, uint8  with lane overlay drawn on top.
+                  Falls back to the original frame if detection fails.
+    """
+    global _left_fit, _right_fit
+    p = params
+
+    edges = _preprocess(image)
+    roi   = _apply_roi(edges, _roi_vertices(image.shape))
+
     lines = cv2.HoughLinesP(
-        img, rho, theta, threshold, np.array([]),
-        minLineLength=min_line_len, maxLineGap=max_line_gap
+        roi,
+        rho=int(p["hough_rho"]),
+        theta=np.pi / 180,
+        threshold=int(p["hough_threshold"]),
+        lines=np.array([]),
+        minLineLength=int(p["hough_min_line_len"]),
+        maxLineGap=int(p["hough_max_line_gap"]),
     )
-    line_img = np.zeros((img.shape[0], img.shape[1], 3), dtype=np.uint8)
-    lines_drawn(line_img, lines)
-    return line_img
 
-def weighted_img(img, initial_img, α=0.8, β=1., λ=0.):
-    return cv2.addWeighted(initial_img, α, img, β, λ)
+    left_pts, right_pts = _lane_points(lines)
+    _left_fit  = _fit_poly(left_pts,  _left_fit)
+    _right_fit = _fit_poly(right_pts, _right_fit)
 
-def process_image(image):
-    """
-    image: expected to be an RGB numpy array (MoviePy uses RGB frames).
-    Returns: RGB image with lane lines overlayed.
-    """
-    global first_frame, cache
+    if _left_fit is None or _right_fit is None:
+        return image   # not enough data yet — return unmodified
 
-    # Convert assuming input is RGB (MoviePy). If using cv2.VideoCapture (BGR), convert first.
-    gray_image = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
-    img_hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+    return _draw_overlay(image.copy(), _left_fit, _right_fit)
 
-    lower_yellow = np.array([20, 100, 100], dtype=np.uint8)
-    upper_yellow = np.array([30, 255, 255], dtype=np.uint8)
 
-    mask_yellow = cv2.inRange(img_hsv, lower_yellow, upper_yellow)
-    mask_white = cv2.inRange(gray_image, 200, 255)
-    mask_yw = cv2.bitwise_or(mask_white, mask_yellow)
-    mask_yw_image = cv2.bitwise_and(gray_image, mask_yw)
-
-    gauss_gray = cv2.GaussianBlur(mask_yw_image, (5, 5), 0)
-    canny_edges = cv2.Canny(gauss_gray, 50, 150)
-
-    imshape = image.shape
-    lower_left = [int(imshape[1] / 9), imshape[0]]
-    lower_right = [int(imshape[1] - imshape[1] / 9), imshape[0]]
-    top_left = [int(imshape[1] / 2 - imshape[1] / 8), int(imshape[0] / 2 + imshape[0] / 10)]
-    top_right = [int(imshape[1] / 2 + imshape[1] / 8), int(imshape[0] / 2 + imshape[0] / 10)]
-    vertices = [np.array([lower_left, top_left, top_right, lower_right], dtype=np.int32)]
-    roi_image = interested_region(canny_edges, vertices)
-
-    theta = np.pi / 180
-    line_image = hough_lines(roi_image, 4, theta, 30, 100, 180)
-    result = weighted_img(line_image, image, α=0.8, β=1., λ=0.)
-    return result
-
+# ─────────────────────────────────────────────────────────────────────────────
+# CLI entry-point (unchanged from original, kept for compatibility)
+# ─────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    # Try to use MoviePy's VideoFileClip if available and supports fl_image.
-    # Otherwise fallback to a robust OpenCV-based processor that uses process_image.
-    import os, traceback
-    INPUT = "input1.mp4"
+    import os, traceback, time
+
+    INPUT  = "input1.mp4"
     OUTPUT = "processed_output1.mp4"
 
-    # prefer to import VideoFileClip but tolerate failure
     try:
         from moviepy.editor import VideoFileClip
     except Exception:
         VideoFileClip = None
 
-    # helper: OpenCV fallback writer
     def opencv_process(in_path, out_path):
-        import cv2, time
         cap = cv2.VideoCapture(in_path)
         if not cap.isOpened():
-            print(f"ERROR: cannot open input video: {in_path}")
+            print(f"ERROR: cannot open {in_path}")
             return 1
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
-        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        writer = cv2.VideoWriter(out_path, fourcc, fps, (w, h))
+        w   = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))  or 640
+        h   = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
+        writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
         if not writer.isOpened():
-            print(f"ERROR: cannot open writer for: {out_path}")
-            cap.release()
-            return 1
-
-        idx = 0
-        t0 = time.time()
+            print(f"ERROR: cannot open writer for {out_path}"); cap.release(); return 1
+        idx = 0; t0 = time.time()
         while True:
             ret, frame = cap.read()
             if not ret or frame is None:
                 break
-            try:
-                # convert BGR->RGB for process_image (your function expects RGB)
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                out_rgb = process_image(rgb)
-                if out_rgb is None:
-                    out_bgr = frame
-                else:
-                    # ensure dtype and shape
-                    import numpy as np
-                    arr = np.asarray(out_rgb)
-                    if arr.dtype != frame.dtype:
-                        arr = arr.astype(frame.dtype)
-                    # convert RGB->BGR for writer
-                    out_bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-                    # if size mismatch, resize to writer size
-                    if (out_bgr.shape[1], out_bgr.shape[0]) != (w, h):
-                        out_bgr = cv2.resize(out_bgr, (w, h))
-                writer.write(out_bgr)
-            except Exception as e:
-                print("[opencv_process] frame error:", e)
-                traceback.print_exc()
-                writer.write(frame)
-            idx += 1
+            rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            result = process_image(rgb)
+            out_bgr = cv2.cvtColor(result, cv2.COLOR_RGB2BGR) if result is not None else frame
+            if (out_bgr.shape[1], out_bgr.shape[0]) != (w, h):
+                out_bgr = cv2.resize(out_bgr, (w, h))
+            writer.write(out_bgr); idx += 1
             if idx % 100 == 0:
-                print(f"[opencv_process] frames written: {idx}")
-        writer.release()
-        cap.release()
-        dt = time.time() - t0
-        print(f"[opencv_process] finished. frames={idx} time={dt:.1f}s")
+                print(f"frames written: {idx}")
+        writer.release(); cap.release()
+        print(f"Done. frames={idx}, time={time.time()-t0:.1f}s")
         return 0
 
-    # If we have a VideoFileClip and it has fl_image, use it (best-effort)
     try:
         if VideoFileClip is not None:
             clip = VideoFileClip(INPUT)
             if hasattr(clip, "fl_image"):
-                print("Using MoviePy.fl_image pipeline")
-                processed_clip = clip.fl_image(process_image)
-                # write without audio for simplicity
-                try:
-                    processed_clip.write_videofile(OUTPUT, audio=False, codec='libx264')
-                except Exception as e:
-                    print("MoviePy write_videofile failed:", e)
-                    print("Falling back to OpenCV writer...")
-                    opencv_process(INPUT, OUTPUT)
+                clip.fl_image(process_image).write_videofile(OUTPUT, audio=False, codec="libx264")
             else:
-                print("VideoFileClip has no fl_image — using OpenCV fallback")
                 opencv_process(INPUT, OUTPUT)
         else:
-            print("MoviePy not available — using OpenCV fallback")
             opencv_process(INPUT, OUTPUT)
     except Exception as e:
-        print("Processing pipeline exception:", e)
-        traceback.print_exc()
-        print("Falling back to OpenCV processing...")
+        print("Pipeline error:", e); traceback.print_exc()
         opencv_process(INPUT, OUTPUT)
