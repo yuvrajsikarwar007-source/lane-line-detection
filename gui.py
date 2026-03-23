@@ -1,14 +1,4 @@
-"""
-Lane Detection GUI  — Enhanced
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Features added over the original:
-  • Dark "Catppuccin Mocha" colour scheme
-  • Seek / scrub bar with frame-accurate seeking
-  • Labels above each video panel ("Original" / "Lane Detection")
-  • Settings sidebar — live sliders for every detection parameter
-  • Reset-to-defaults button
-  • Cleaner status bar with frame counter
-"""
+
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -18,26 +8,22 @@ import cv2, time, threading, queue, os, sys, traceback
 import main as _main
 from main import process_image, params, reset_state
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Constants
-# ─────────────────────────────────────────────────────────────────────────────
+
 FRAME_W, FRAME_H = 580, 435
 DELAY_MS         = 28
 DEFAULT_VIDEO    = "input2.mp4"
 
-# Snapshot of defaults taken before the GUI touches params
+
 _DEFAULT_PARAMS  = dict(params)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Playback state
-# ─────────────────────────────────────────────────────────────────────────────
+
 cap           = None
 video_path    = DEFAULT_VIDEO
 playing       = False
 saving        = False
 total_frames  = 0
 current_frame = 0
-_seeking      = False          # True while user drags the seek slider
+_seeking      = False          
 
 status_q       = queue.Queue()
 save_progress_q = queue.Queue()
@@ -46,9 +32,7 @@ _last_time   = time.time()
 _frame_count = 0
 _fps_disp    = 0.0
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Helpers
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 def _safe_resize(img, size):
     try:
@@ -79,14 +63,12 @@ def _open_video(path: str):
         total_frames = 0
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Main frame-update loop (runs on the Tk thread via root.after)
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 def update_frames():
     global cap, playing, _last_time, _frame_count, _fps_disp, current_frame
 
-    # ── drain inter-thread queues ────────────────────────────────────────────
+    
     try:
         while True:
             msg = status_q.get_nowait()
@@ -124,12 +106,12 @@ def update_frames():
         root.after(DELAY_MS, update_frames)
         return
 
-    # ── update seek bar ──────────────────────────────────────────────────────
+    # update seek bar 
     current_frame = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
     if total_frames > 0 and not _seeking:
         seek_var.set(int(current_frame / total_frames * 1000))
 
-    # ── FPS counter ──────────────────────────────────────────────────────────
+    #  FPS counter 
     _frame_count += 1
     now = time.time()
     dt  = now - _last_time
@@ -138,7 +120,7 @@ def update_frames():
         _frame_count = 0
         _last_time   = now
 
-    # ── raw panel ────────────────────────────────────────────────────────────
+    # raw panel 
     raw_small = _safe_resize(frame, (FRAME_W, FRAME_H))
     if raw_small is not None:
         try:
@@ -149,7 +131,7 @@ def update_frames():
         except Exception as e:
             print("raw panel:", e, file=sys.stderr)
 
-    # ── processed panel ──────────────────────────────────────────────────────
+    # processed panel 
     try:
         in_rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         processed = process_image(in_rgb)
@@ -163,7 +145,7 @@ def update_frames():
         print("processing:", e, file=sys.stderr)
         traceback.print_exc()
 
-    # ── status bar text ──────────────────────────────────────────────────────
+
     fname = os.path.basename(video_path)
     status_var.set(
         f"{fname}   |   {_fps_disp:.1f} fps   |   "
@@ -173,9 +155,7 @@ def update_frames():
     root.after(DELAY_MS, update_frames)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Playback controls
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 def open_file():
     global video_path
@@ -208,7 +188,7 @@ def _do_play():
     play_pause_btn.config(text="⏸  Pause")
 
 
-# ── seek bar ─────────────────────────────────────────────────────────────────
+
 
 def _on_seek_press(event):
     global _seeking
@@ -225,9 +205,7 @@ def _on_seek_release(event):
         reset_state()          # clear smoothing so lines don't jump
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Save thread
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 def save_processed_video():
     global saving
@@ -314,11 +292,7 @@ def _saver_done():
     root.after(0, _reenable)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Settings panel
-# ─────────────────────────────────────────────────────────────────────────────
 
-# (key, display label, min, max, is_integer)
 _PARAM_DEFS = [
     ("canny_low",           "Canny  Low",       10,  250, True),
     ("canny_high",          "Canny  High",       50,  500, True),
@@ -388,14 +362,12 @@ def _reset_params(parent):
     _build_settings(parent)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Build the UI
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 root = tk.Tk()
 root.title("Lane Detection  ·  Enhanced")
 
-# ── Colour palette (Catppuccin Mocha) ────────────────────────────────────────
+
 BG        = "#1e1e2e"   # base
 SURFACE   = "#181825"   # mantle
 CRUST     = "#11111b"   # crust
@@ -408,7 +380,7 @@ GREEN     = "#a6e3a1"
 YELLOW    = "#f9e2af"
 BUTTON_BG = "#313244"   # surface 0
 
-# ── ttk style ─────────────────────────────────────────────────────────────────
+
 style = ttk.Style(root)
 style.theme_use("clam")
 
@@ -474,7 +446,7 @@ WIN_H = FRAME_H + 200
 root.geometry(f"{WIN_W}x{WIN_H}")
 root.minsize(WIN_W, WIN_H)
 
-# ── toolbar ───────────────────────────────────────────────────────────────────
+
 toolbar = ttk.Frame(root)
 toolbar.pack(side="top", fill="x", padx=10, pady=(10, 4))
 
@@ -488,7 +460,7 @@ play_pause_btn.pack(side="left",  padx=5)
 save_btn.pack(side="left",  padx=5)
 quit_btn.pack(side="right", padx=5)
 
-# ── content row ───────────────────────────────────────────────────────────────
+
 content = ttk.Frame(root)
 content.pack(fill="both", expand=True, padx=10, pady=4)
 
@@ -513,7 +485,7 @@ ttk.Label(proc_col, text="🛣  Lane Detection", style="PanelHeader.TLabel").pac
 lbl_proc = tk.Label(proc_col, bg="#000000", width=FRAME_W, height=FRAME_H)
 lbl_proc.pack()
 
-# ── seek bar ──────────────────────────────────────────────────────────────────
+
 seek_row = ttk.Frame(left_area)
 seek_row.pack(fill="x", pady=(8, 2))
 
@@ -527,7 +499,7 @@ ttk.Label(seek_row, text="⏭", foreground=OVERLAY0).pack(side="left")
 seek_bar.bind("<ButtonPress-1>",   _on_seek_press)
 seek_bar.bind("<ButtonRelease-1>", _on_seek_release)
 
-# ── status + progress ─────────────────────────────────────────────────────────
+
 bottom = ttk.Frame(left_area)
 bottom.pack(fill="x", pady=(4, 0))
 
@@ -543,7 +515,7 @@ progress_var = tk.IntVar(value=0)
 ttk.Progressbar(bottom, orient="horizontal", length=200,
                 mode="determinate", variable=progress_var).pack(side="right", padx=6)
 
-# ── settings sidebar ──────────────────────────────────────────────────────────
+
 settings_outer = tk.Frame(content, bg=SURFACE, width=290)
 settings_outer.pack(side="right", fill="y", padx=(8, 0))
 settings_outer.pack_propagate(False)
@@ -566,14 +538,14 @@ settings_frame.bind(
 
 _build_settings(settings_frame)
 
-# ── initialise video ──────────────────────────────────────────────────────────
+
 if os.path.exists(video_path):
     _open_video(video_path)
     status_var.set(f"Ready — loaded {os.path.basename(video_path)}")
 else:
     status_var.set("Ready — open a video file to begin")
 
-# ── window-close handler ──────────────────────────────────────────────────────
+
 def _on_close():
     global playing
     playing = False
@@ -582,6 +554,6 @@ def _on_close():
 
 root.protocol("WM_DELETE_WINDOW", _on_close)
 
-# ── kick off the frame loop ───────────────────────────────────────────────────
+
 root.after(DELAY_MS, update_frames)
 root.mainloop()

@@ -1,9 +1,6 @@
 import numpy as np
 import cv2
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Tunable parameters — the GUI settings panel writes directly into this dict.
-# ─────────────────────────────────────────────────────────────────────────────
 params = {
     "canny_low":          50,
     "canny_high":        150,
@@ -11,14 +8,12 @@ params = {
     "hough_min_line_len": 80,
     "hough_max_line_gap": 150,
     "hough_rho":           2,
-    "blur_kernel":         5,   # must be odd; enforced in GUI
+    "blur_kernel":         5,  
     "clahe_clip":        2.0,
-    "smooth_alpha":      0.15,  # EMA weight for new frame (lower = smoother)
+    "smooth_alpha":      0.15,  
 }
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Temporal smoothing state (polynomial coefficients for x = f(y))
-# ─────────────────────────────────────────────────────────────────────────────
+
 _left_fit  = None
 _right_fit = None
 
@@ -30,16 +25,12 @@ def reset_state():
     _right_fit = None
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Preprocessing
-# ─────────────────────────────────────────────────────────────────────────────
-
 def _preprocess(image: np.ndarray) -> np.ndarray:
     """
     Return a binary edge image robust to shadows and low light.
 
     Strategy
-    --------
+    
     1. CLAHE on the L channel (Lab colour space) to equalise brightness and
        lift detail from shadowed regions.
     2. White mask  — grayscale ≥ 200 after enhancement.
@@ -48,24 +39,24 @@ def _preprocess(image: np.ndarray) -> np.ndarray:
     """
     p = params
 
-    # ── 1. CLAHE enhancement ────────────────────────────────────────────────
+    
     lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
     l, a, b = cv2.split(lab)
     clahe = cv2.createCLAHE(clipLimit=float(p["clahe_clip"]), tileGridSize=(8, 8))
     l_eq = clahe.apply(l)
     enhanced = cv2.cvtColor(cv2.merge([l_eq, a, b]), cv2.COLOR_LAB2RGB)
 
-    # ── 2. White mask ───────────────────────────────────────────────────────
+    # 2. White mask
     gray = cv2.cvtColor(enhanced, cv2.COLOR_RGB2GRAY)
     white_mask = cv2.inRange(gray, 195, 255)
 
-    # ── 3. Yellow mask (broadened hue range for dim/shadow conditions) ──────
+    # 3. Yellow mask 
     hsv = cv2.cvtColor(enhanced, cv2.COLOR_RGB2HSV)
     yellow_mask = cv2.inRange(hsv,
                               np.array([15,  60,  60], np.uint8),
                               np.array([38, 255, 255], np.uint8))
 
-    # ── 4. Combine and edge-detect ──────────────────────────────────────────
+    #  4. Combine and edge-detect 
     combined    = cv2.bitwise_or(white_mask, yellow_mask)
     masked_gray = cv2.bitwise_and(gray, combined)
 
@@ -76,9 +67,6 @@ def _preprocess(image: np.ndarray) -> np.ndarray:
     return edges
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Region of interest
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _roi_vertices(imshape):
     h, w = imshape[:2]
@@ -97,9 +85,7 @@ def _apply_roi(img, vertices):
     return cv2.bitwise_and(img, mask)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Lane pixel extraction from Hough lines
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 def _lane_points(lines):
     """
@@ -117,19 +103,17 @@ def _lane_points(lines):
             if abs(dx) < 1e-6:
                 continue
             slope = (y2 - y1) / dx
-            if abs(slope) < 0.4:        # discard near-horizontal noise
+            if abs(slope) < 0.4:        
                 continue
-            if slope < 0:               # negative slope → left lane
+            if slope < 0:               
                 left_pts.extend([(x1, y1), (x2, y2)])
-            else:                       # positive slope → right lane
+            else:                       
                 right_pts.extend([(x1, y1), (x2, y2)])
 
     return left_pts, right_pts
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Polynomial fitting with EMA temporal smoothing
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 def _fit_poly(pts, prev_fit):
     """
@@ -152,9 +136,7 @@ def _fit_poly(pts, prev_fit):
     return (1.0 - α) * prev_fit + α * fit
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Curvature and offset
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 def _curvature_px(fit, y_eval):
     """Radius of curvature in pixels at row y_eval."""
@@ -178,9 +160,7 @@ def _lane_offset_px(left_fit, right_fit, imshape):
     return (lx + rx) / 2.0 - w / 2.0
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Drawing
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 def _poly_pts(fit, y_start, y_end, n=60):
     """Return an (n, 1, 2) int32 array suitable for cv2.polylines."""
@@ -208,12 +188,11 @@ def _draw_overlay(image: np.ndarray, left_fit, right_fit) -> np.ndarray:
     right_pts = np.stack([rxs, ys.astype(np.int32)], axis=1)[::-1]
     poly_pts  = np.vstack([left_pts, right_pts]).reshape(-1, 1, 2)
 
-    # ── filled lane polygon ──────────────────────────────────────────────────
+
     overlay = image.copy()
     cv2.fillPoly(overlay, [poly_pts], (0, 210, 90))
     image = cv2.addWeighted(overlay, 0.22, image, 0.78, 0)
 
-    # ── lane boundary lines ──────────────────────────────────────────────────
     line_layer = np.zeros_like(image)
     cv2.polylines(line_layer, [_poly_pts(left_fit,  y_top, y_bot)],
                   False, (255, 130, 0), 8, cv2.LINE_AA)
@@ -221,14 +200,14 @@ def _draw_overlay(image: np.ndarray, left_fit, right_fit) -> np.ndarray:
                   False, (0, 140, 255), 8, cv2.LINE_AA)
     image = cv2.addWeighted(image, 1.0, line_layer, 1.0, 0)
 
-    # ── curvature & offset ───────────────────────────────────────────────────
+    
     y_mid     = (y_top + y_bot) // 2
     curv_l    = _curvature_px(left_fit,  y_mid)
     curv_r    = _curvature_px(right_fit, y_mid)
     curv_px   = (curv_l + curv_r) / 2.0
     offset_px = _lane_offset_px(left_fit, right_fit, image.shape)
 
-    # Convert pixels → metres  (assume lane width ≈ 700 px = 3.7 m)
+    
     px_per_m  = 700.0 / 3.7
     curv_m    = curv_px  / px_per_m
     offset_m  = offset_px / px_per_m
@@ -248,9 +227,7 @@ def _draw_overlay(image: np.ndarray, left_fit, right_fit) -> np.ndarray:
     return image
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Public entry-point
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 def process_image(image: np.ndarray) -> np.ndarray:
     """
@@ -284,14 +261,12 @@ def process_image(image: np.ndarray) -> np.ndarray:
     _right_fit = _fit_poly(right_pts, _right_fit)
 
     if _left_fit is None or _right_fit is None:
-        return image   # not enough data yet — return unmodified
+        return image   
 
     return _draw_overlay(image.copy(), _left_fit, _right_fit)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CLI entry-point (unchanged from original, kept for compatibility)
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 if __name__ == "__main__":
     import os, traceback, time
