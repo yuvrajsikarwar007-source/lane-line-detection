@@ -1,70 +1,129 @@
 import numpy as np
 import cv2
 
-params = {
+DEFAULT_PARAMS = {
     "canny_low":          50,
     "canny_high":        150,
     "hough_threshold":    30,
     "hough_min_line_len": 80,
     "hough_max_line_gap": 150,
     "hough_rho":           2,
-    "blur_kernel":         5,  
+    "blur_kernel":         5,
     "clahe_clip":        2.0,
-    "smooth_alpha":      0.15,  
+    "smooth_alpha":      0.15,
 }
 
 
-_left_fit  = None
-_right_fit = None
+class LaneDetector:
+    """Stateful lane-line detector with isolated parameters and smoothing state."""
 
+    def __init__(self, params=None):
+        self.params = dict(DEFAULT_PARAMS)
+        if params is not None:
+            self.params.update(params)
+        self._left_fit = None
+        self._right_fit = None
 
-def reset_state():
-    """Call whenever a new video is opened or the user seeks."""
-    global _left_fit, _right_fit
-    _left_fit  = None
-    _right_fit = None
+    def reset_state(self):
+        """Call whenever a new video is opened or the user seeks."""
+        self._left_fit = None
+        self._right_fit = None
 
+    def _preprocess(self, image: np.ndarray) -> np.ndarray:
+        """
+        Return a binary edge image robust to shadows and low light.
 
-def _preprocess(image: np.ndarray) -> np.ndarray:
-    """
-    Return a binary edge image robust to shadows and low light.
+        Strategy
+        1. CLAHE on the L channel (Lab colour space) to equalise brightness and
+           lift detail from shadowed regions.
+        2. White mask  — grayscale >= 195 after enhancement.
+        3. Yellow mask — HSV with relaxed saturation floor (works in dim light).
+        4. Combine, blur, Canny.
+        """
+        p = self.params
 
-    Strategy
-    
-    1. CLAHE on the L channel (Lab colour space) to equalise brightness and
-       lift detail from shadowed regions.
-    2. White mask  — grayscale ≥ 200 after enhancement.
-    3. Yellow mask — HSV with relaxed saturation floor (works in dim light).
-    4. Combine, blur, Canny.
-    """
-    p = params
+        lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
+        l, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=float(p["clahe_clip"]), tileGridSize=(8, 8))
+        l_eq = clahe.apply(l)
+        enhanced = cv2.cvtColor(cv2.merge([l_eq, a, b]), cv2.COLOR_LAB2RGB)
 
-    
-    lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
-    l, a, b = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=float(p["clahe_clip"]), tileGridSize=(8, 8))
-    l_eq = clahe.apply(l)
-    enhanced = cv2.cvtColor(cv2.merge([l_eq, a, b]), cv2.COLOR_LAB2RGB)
+        # 2. White mask
+        gray = cv2.cvtColor(enhanced, cv2.COLOR_RGB2GRAY)
+        white_mask = cv2.inRange(gray, 195, 255)
 
-    # 2. White mask
-    gray = cv2.cvtColor(enhanced, cv2.COLOR_RGB2GRAY)
-    white_mask = cv2.inRange(gray, 195, 255)
+        # 3. Yellow mask
+        hsv = cv2.cvtColor(enhanced, cv2.COLOR_RGB2HSV)
+        yellow_mask = cv2.inRange(
+            hsv,
+            np.array([15, 60, 60], np.uint8),
+            np.array([38, 255, 255], np.uint8),
+        )
 
-    # 3. Yellow mask 
-    hsv = cv2.cvtColor(enhanced, cv2.COLOR_RGB2HSV)
-    yellow_mask = cv2.inRange(hsv,
-                              np.array([15,  60,  60], np.uint8),
-                              np.array([38, 255, 255], np.uint8))
+        # 4. Combine and edge-detect
+        combined = cv2.bitwise_or(white_mask, yellow_mask)
+        masked_gray = cv2.bitwise_and(gray, combined)
 
-    #  4. Combine and edge-detect 
-    combined    = cv2.bitwise_or(white_mask, yellow_mask)
-    masked_gray = cv2.bitwise_and(gray, combined)
+        k = int(p["blur_kernel"])
+        k = k if k % 2 == 1 else k + 1  # force odd
+        blurred = cv2.GaussianBlur(masked_gray, (k, k), 0)
+        edges = cv2.Canny(blurred, int(p["canny_low"]), int(p["canny_high"]))
+        return edges
 
-    k = int(p["blur_kernel"])
-    k = k if k % 2 == 1 else k + 1      # force odd
-    blurred = cv2.GaussianBlur(masked_gray, (k, k), 0)
-    edges   = cv2.Canny(blurred, int(p["canny_low"]), int(p["canny_high"]))
-    return edges
+    def _fit_poly(self, pts, prev_fit):
+        """
+        Fit a 2nd-degree polynomial  x = A·y² + B·y + C  to lane points.
+        Blends with the previous frame's fit via EMA for temporal stability.
+        Returns the new fit array, or prev_fit if not enough data.
+        """
+        if len(pts) < 4:
+            return prev_fit
+        arr = np.array(pts)
+        xs, ys = arr[:, 0], arr[:, 1]
+        try:
+            fit = np.polyfit(ys, xs, 2)
+        except np.linalg.LinAlgError:
+            return prev_fit
+
+        if prev_fit is None:
+            return fit
+        alpha = float(self.params["smooth_alpha"])
+        return (1.0 - alpha) * prev_fit + alpha * fit
+
+    def process_image(self, image: np.ndarray) -> np.ndarray:
+        """
+        Parameters
+        ----------
+        image : np.ndarray  — RGB, uint8
+
+        Returns
+        -------
+        np.ndarray  — RGB, uint8  with lane overlay drawn on top.
+                      Falls back to the original frame if detection fails.
+        """
+        p = self.params
+
+        edges = self._preprocess(image)
+        roi = _apply_roi(edges, _roi_vertices(image.shape))
+
+        lines = cv2.HoughLinesP(
+            roi,
+            rho=int(p["hough_rho"]),
+            theta=np.pi / 180,
+            threshold=int(p["hough_threshold"]),
+            lines=np.array([]),
+            minLineLength=int(p["hough_min_line_len"]),
+            maxLineGap=int(p["hough_max_line_gap"]),
+        )
+
+        left_pts, right_pts = _lane_points(lines)
+        self._left_fit = self._fit_poly(left_pts, self._left_fit)
+        self._right_fit = self._fit_poly(right_pts, self._right_fit)
+
+        if self._left_fit is None or self._right_fit is None:
+            return image
+
+        return _draw_overlay(image.copy(), self._left_fit, self._right_fit)
 
 
 
@@ -115,25 +174,7 @@ def _lane_points(lines):
 
 
 
-def _fit_poly(pts, prev_fit):
-    """
-    Fit a 2nd-degree polynomial  x = A·y² + B·y + C  to lane points.
-    Blends with the previous frame's fit via EMA for temporal stability.
-    Returns the new fit array, or prev_fit if not enough data.
-    """
-    if len(pts) < 4:
-        return prev_fit
-    arr = np.array(pts)
-    xs, ys = arr[:, 0], arr[:, 1]
-    try:
-        fit = np.polyfit(ys, xs, 2)
-    except np.linalg.LinAlgError:
-        return prev_fit
-
-    if prev_fit is None:
-        return fit
-    α = float(params["smooth_alpha"])
-    return (1.0 - α) * prev_fit + α * fit
+# ROI & Hough helpers
 
 
 
@@ -229,41 +270,18 @@ def _draw_overlay(image: np.ndarray, left_fit, right_fit) -> np.ndarray:
 
 
 
+_default_detector = LaneDetector()
+params = _default_detector.params
+
+
+def reset_state():
+    """Reset the default module-level detector state."""
+    _default_detector.reset_state()
+
+
 def process_image(image: np.ndarray) -> np.ndarray:
-    """
-    Parameters
-    ----------
-    image : np.ndarray  — RGB, uint8
-
-    Returns
-    -------
-    np.ndarray  — RGB, uint8  with lane overlay drawn on top.
-                  Falls back to the original frame if detection fails.
-    """
-    global _left_fit, _right_fit
-    p = params
-
-    edges = _preprocess(image)
-    roi   = _apply_roi(edges, _roi_vertices(image.shape))
-
-    lines = cv2.HoughLinesP(
-        roi,
-        rho=int(p["hough_rho"]),
-        theta=np.pi / 180,
-        threshold=int(p["hough_threshold"]),
-        lines=np.array([]),
-        minLineLength=int(p["hough_min_line_len"]),
-        maxLineGap=int(p["hough_max_line_gap"]),
-    )
-
-    left_pts, right_pts = _lane_points(lines)
-    _left_fit  = _fit_poly(left_pts,  _left_fit)
-    _right_fit = _fit_poly(right_pts, _right_fit)
-
-    if _left_fit is None or _right_fit is None:
-        return image   
-
-    return _draw_overlay(image.copy(), _left_fit, _right_fit)
+    """Process a single RGB frame using the default module-level detector."""
+    return _default_detector.process_image(image)
 
 
 
@@ -292,7 +310,7 @@ if __name__ == "__main__":
         print(f"ERROR: input video not found: {args.input}", file=sys.stderr)
         sys.exit(1)
 
-    reset_state()
+    detector = LaneDetector()
 
     try:
         from moviepy.editor import VideoFileClip
@@ -319,7 +337,7 @@ if __name__ == "__main__":
             if not ret or frame is None:
                 break
             rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            result = process_image(rgb)
+            result = detector.process_image(rgb)
             out_bgr = cv2.cvtColor(result, cv2.COLOR_RGB2BGR) if result is not None else frame
             if (out_bgr.shape[1], out_bgr.shape[0]) != (w, h):
                 out_bgr = cv2.resize(out_bgr, (w, h))
@@ -337,7 +355,7 @@ if __name__ == "__main__":
         if VideoFileClip is not None:
             clip = VideoFileClip(args.input)
             if hasattr(clip, "fl_image"):
-                clip.fl_image(process_image).write_videofile(args.output, audio=False, codec="libx264")
+                clip.fl_image(detector.process_image).write_videofile(args.output, audio=False, codec="libx264")
             else:
                 exit_code = opencv_process(args.input, args.output)
         else:

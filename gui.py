@@ -5,8 +5,7 @@ from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk
 import cv2, time, threading, queue, os, sys, traceback
 
-import main as _main
-from main import process_image, params, reset_state
+from main import LaneDetector, DEFAULT_PARAMS
 
 
 FRAME_W, FRAME_H = 580, 435
@@ -14,7 +13,8 @@ DELAY_MS         = 28
 DEFAULT_VIDEO    = "challenge1.mp4"
 
 
-_DEFAULT_PARAMS  = dict(params)
+_DEFAULT_PARAMS  = dict(DEFAULT_PARAMS)
+detector         = LaneDetector()
 
 
 cap           = None
@@ -52,7 +52,7 @@ def _open_video(path: str):
     """Open VideoCapture, read metadata, reset detection state."""
     global cap, total_frames, current_frame
     _release_capture()
-    reset_state()
+    detector.reset_state()
     cap = cv2.VideoCapture(path)
     if cap.isOpened():
         total_frames  = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -134,7 +134,7 @@ def update_frames():
     # processed panel 
     try:
         in_rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        processed = process_image(in_rgb)
+        processed = detector.process_image(in_rgb)
         if processed is not None:
             proc_small = _safe_resize(processed, (FRAME_W, FRAME_H))
             if proc_small is not None:
@@ -202,7 +202,7 @@ def _on_seek_release(event):
         target = int(seek_var.get() / 1000 * total_frames)
         cap.set(cv2.CAP_PROP_POS_FRAMES, target)
         current_frame = target
-        reset_state()          # clear smoothing so lines don't jump
+        detector.reset_state() # clear smoothing so lines don't jump
 
 
 
@@ -224,11 +224,15 @@ def save_processed_video():
         btn.config(state="disabled")
     progress_var.set(0)
     progress_text_var.set("Starting…")
-    threading.Thread(target=_saver_thread,
-                     args=(video_path, out_path), daemon=True).start()
+    threading.Thread(
+        target=_saver_thread,
+        args=(video_path, out_path, dict(detector.params)),
+        daemon=True,
+    ).start()
 
 
-def _saver_thread(in_path, out_path):
+def _saver_thread(in_path, out_path, export_params):
+    saver_detector = LaneDetector(params=export_params)
     try:
         capw = cv2.VideoCapture(in_path)
         if not capw.isOpened():
@@ -251,7 +255,7 @@ def _saver_thread(in_path, out_path):
                 break
             try:
                 in_rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                processed = process_image(in_rgb)
+                processed = saver_detector.process_image(in_rgb)
                 if processed is None:
                     out_bgr = frame
                 else:
@@ -322,7 +326,7 @@ def _build_settings(parent):
         ttk.Label(row, text=label, width=15, anchor="w",
                   style="Settings.TLabel").pack(side="left")
 
-        cur  = params[key]
+        cur  = detector.params[key]
         dvar = tk.DoubleVar(value=float(cur))
         disp_lbl = ttk.Label(row, width=7, anchor="e", style="Settings.TLabel",
                              text=str(cur) if is_int else f"{cur:.3f}")
@@ -335,11 +339,11 @@ def _build_settings(parent):
                     val = int(round(raw))
                     if k == "blur_kernel":              # must be odd
                         val = val if val % 2 == 1 else val + 1
-                    params[k] = val
+                    detector.params[k] = val
                     lbl.config(text=str(val))
                 else:
                     val = round(raw, 3)
-                    params[k] = val
+                    detector.params[k] = val
                     lbl.config(text=f"{val:.3f}")
             return cb
 
@@ -357,8 +361,8 @@ def _build_settings(parent):
 
 
 def _reset_params(parent):
-    params.update(_DEFAULT_PARAMS)
-    reset_state()
+    detector.params.update(_DEFAULT_PARAMS)
+    detector.reset_state()
     _build_settings(parent)
 
 
