@@ -11,7 +11,7 @@ from main import process_image, params, reset_state
 
 FRAME_W, FRAME_H = 580, 435
 DELAY_MS         = 28
-DEFAULT_VIDEO    = "input2.mp4"
+DEFAULT_VIDEO    = "challenge1.mp4"
 
 
 _DEFAULT_PARAMS  = dict(params)

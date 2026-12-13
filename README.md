@@ -2,100 +2,103 @@
 
 ## 🚗 Project Overview
 
-This project implements a **lane line detection system in Python** using **computer vision techniques** (OpenCV). The system processes road images or video frames and highlights the road lane boundaries. Lane line detection is a fundamental task in developing **driver assistance systems (ADAS)** and autonomous driving features. :contentReference[oaicite:1]{index=1}
+This project implements a **lane line detection system in Python** using **OpenCV** and **NumPy**. It processes road video frames to detect white and yellow lane markings, fits smoothed quadratic lane curves, highlights the drivable lane area, and estimates curvature radius and lateral lane offset.
 
-This repository contains:
-- A **GUI interface** (in `gui.py`) for testing lane detection
-- A **core detection logic** in `main.py`
-- Sample **videos and debug images**
+This repository includes:
+- **Core detection pipeline & CLI** (`main.py`)
+- **Interactive desktop GUI** (`gui.py`) with live parameter sliders, seeking, and `.mp4` export
+- **Sample test videos** (`challenge1.mp4`–`challenge3.mp4`) and a sample output image (`debug_out.png`)
+
+![Sample lane detection output](debug_out.png)
 
 ---
 
-## 🎯 Use Case / Why It Matters
+## 🎯 Use Cases
 
-Lane detection is used in many real-world applications, such as:  
-✔ Advanced Driver Assistance Systems (ADAS)  
-✔ Lane departure warnings  
-✔ Road navigation systems  
-✔ Autonomous and semi-autonomous vehicles
-
-Accurately detecting lane lines helps a vehicle understand the road geometry and maintain proper lane positioning. :contentReference[oaicite:2]{index=2}
+Lane detection is a core building block for:
+- Advanced Driver Assistance Systems (ADAS)
+- Lane departure warning systems
+- Road geometry estimation
+- Autonomous and semi-autonomous driving pipelines
 
 ---
 
 ## 🛠️ Technologies & Libraries
 
-This project uses:
 - **Python 3**
-- **OpenCV** — for image and video processing
-- **NumPy** — for array manipulation
-- Other standard Python libraries
+- **OpenCV** (`opencv-python`) — image preprocessing, Canny edge detection, Hough transform, and video I/O
+- **NumPy** (`numpy`) — array operations and polynomial curve fitting
+- **Pillow** (`Pillow`) — frame rendering in the Tkinter GUI
+- **Tkinter** (Python standard library) — desktop GUI interface
+- **MoviePy** *(optional)* — alternative video writer in `main.py` (automatically falls back to OpenCV)
 
 ---
 
 ## 📂 Repository Contents
 
-├── main.py # Core lane detection logic
-├── gui.py # Simple graphical interface
-├── challenge1.mp4 # Sample test video
-├── challenge2.mp4 # Sample test video
-├── challenge3.mp4 # Sample test video
-├── debug_out.png # Example output image
-├── README.md # This file
-└── ... # (other files like .gitignore, venv excluded)
-
+```text
+├── main.py            # Core lane detection pipeline and CLI runner
+├── gui.py             # Tkinter GUI with live parameter tuning and video export
+├── requirements.txt   # Python dependencies
+├── challenge1.mp4     # Sample test video (default)
+├── challenge2.mp4     # Sample test video
+├── challenge3.mp4     # Sample test video
+├── debug_out.png      # Sample output frame
+├── .gitignore         # Ignores venv, caches, and OS files
+└── README.md          # Project documentation
+```
 
 ---
 
-## ▶️ How to Run the Project
+## ▶️ Getting Started
 
-### 1️⃣ Clone the Repository
+### 1. Clone the Repository
 
 ```bash
 git clone https://github.com/yuvrajsikarwar007-source/Lane-Line-Detection.git
 cd Lane-Line-Detection
 ```
 
+### 2. Install Dependencies
 
-2️⃣ Install Dependencies
+Create and activate a virtual environment (recommended), then install dependencies:
 
-Make sure you have Python 3 installed.
-
-- Then install required libraries:
 ```bash
+python3 -m venv venv
+source venv/bin/activate      # macOS / Linux
+# venv\Scripts\activate       # Windows
 
-pip install opencv-python numpy
+pip install -r requirements.txt
 ```
 
+> **Note (Linux):** If Tkinter is not included with your Python installation, install your distro's `python3-tk` package.
 
-- You can also create a virtual environment first (recommended):
+### 3. Run via CLI (`main.py`)
+
+Process the default video (`challenge1.mp4` -> `processed_output.mp4`):
+
 ```bash
-python -m venv venv
-source venv/bin/activate      # Linux/macOS
-venv\Scripts\activate         # Windows
-pip install opencv-python numpy
-```
-
-▶️ Run via Python (Terminal)
-
-To run the core detection script:
-```bash
-
 python main.py
 ```
 
-You may need to update the video file path inside main.py to point at one of the challenge*.mp4 videos if required.
+Or specify custom input and output paths:
 
-🖱️ Run with GUI
+```bash
+python main.py --input challenge2.mp4 --output out2.mp4
+```
 
-To start the GUI interface:
+Run `python main.py --help` to see all CLI options.
+
+### 4. Run with the GUI (`gui.py`)
+
+Launch the interactive desktop viewer (loads `challenge1.mp4` by default):
+
 ```bash
 python gui.py
 ```
 
-
-This will launch a simple window where you can:
-
-- Load a video
-
-- See real-time lane detection visualization
+In the GUI you can:
+- Open any `.mp4` / `.avi` video file and scrub with the seek bar
+- Compare the original and processed streams side-by-side
+- Tune Canny, Hough, Gaussian blur, CLAHE, and smoothing parameters live
+- Export the processed video to `.mp4`

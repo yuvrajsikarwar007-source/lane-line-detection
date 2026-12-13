@@ -269,10 +269,30 @@ def process_image(image: np.ndarray) -> np.ndarray:
 
 
 if __name__ == "__main__":
-    import os, traceback, time
+    import argparse
+    import os
+    import sys
+    import time
+    import traceback
 
-    INPUT  = "input1.mp4"
-    OUTPUT = "processed_output1.mp4"
+    parser = argparse.ArgumentParser(description="Detect and highlight road lane lines in a video.")
+    parser.add_argument(
+        "-i", "--input",
+        default="challenge1.mp4",
+        help="Path to the input video file (default: challenge1.mp4)",
+    )
+    parser.add_argument(
+        "-o", "--output",
+        default="processed_output.mp4",
+        help="Path to save the processed video file (default: processed_output.mp4)",
+    )
+    args = parser.parse_args()
+
+    if not os.path.exists(args.input):
+        print(f"ERROR: input video not found: {args.input}", file=sys.stderr)
+        sys.exit(1)
+
+    reset_state()
 
     try:
         from moviepy.editor import VideoFileClip
@@ -282,15 +302,18 @@ if __name__ == "__main__":
     def opencv_process(in_path, out_path):
         cap = cv2.VideoCapture(in_path)
         if not cap.isOpened():
-            print(f"ERROR: cannot open {in_path}")
+            print(f"ERROR: cannot open {in_path}", file=sys.stderr)
             return 1
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         w   = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))  or 640
         h   = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
         writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
         if not writer.isOpened():
-            print(f"ERROR: cannot open writer for {out_path}"); cap.release(); return 1
-        idx = 0; t0 = time.time()
+            print(f"ERROR: cannot open writer for {out_path}", file=sys.stderr)
+            cap.release()
+            return 1
+        idx = 0
+        t0 = time.time()
         while True:
             ret, frame = cap.read()
             if not ret or frame is None:
@@ -300,22 +323,28 @@ if __name__ == "__main__":
             out_bgr = cv2.cvtColor(result, cv2.COLOR_RGB2BGR) if result is not None else frame
             if (out_bgr.shape[1], out_bgr.shape[0]) != (w, h):
                 out_bgr = cv2.resize(out_bgr, (w, h))
-            writer.write(out_bgr); idx += 1
+            writer.write(out_bgr)
+            idx += 1
             if idx % 100 == 0:
                 print(f"frames written: {idx}")
-        writer.release(); cap.release()
-        print(f"Done. frames={idx}, time={time.time()-t0:.1f}s")
+        writer.release()
+        cap.release()
+        print(f"Done. frames={idx}, time={time.time()-t0:.1f}s -> {out_path}")
         return 0
 
+    exit_code = 0
     try:
         if VideoFileClip is not None:
-            clip = VideoFileClip(INPUT)
+            clip = VideoFileClip(args.input)
             if hasattr(clip, "fl_image"):
-                clip.fl_image(process_image).write_videofile(OUTPUT, audio=False, codec="libx264")
+                clip.fl_image(process_image).write_videofile(args.output, audio=False, codec="libx264")
             else:
-                opencv_process(INPUT, OUTPUT)
+                exit_code = opencv_process(args.input, args.output)
         else:
-            opencv_process(INPUT, OUTPUT)
+            exit_code = opencv_process(args.input, args.output)
     except Exception as e:
-        print("Pipeline error:", e); traceback.print_exc()
-        opencv_process(INPUT, OUTPUT)
+        print("Pipeline error:", e, file=sys.stderr)
+        traceback.print_exc()
+        exit_code = opencv_process(args.input, args.output)
+
+    sys.exit(exit_code)
