@@ -222,7 +222,7 @@ def _on_seek_release(event):
 
 
 def save_processed_video():
-    global saving
+    global saving, playing
     if saving:
         messagebox.showinfo("Saving", "Already saving — please wait.")
         return
@@ -233,6 +233,9 @@ def save_processed_video():
     )
     if not out_path:
         return
+    if playing:
+        playing = False
+        play_pause_btn.config(text="▶  Play")
     saving = True
     for btn in (open_btn, play_pause_btn, save_btn):
         btn.config(state="disabled")
