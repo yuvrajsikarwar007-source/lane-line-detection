@@ -5,7 +5,7 @@ from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk
 import cv2, time, threading, queue, os, sys, traceback
 
-from main import LaneDetector, DEFAULT_PARAMS
+from main import LaneDetector, DEFAULT_PARAMS, VIEW_MODES
 
 
 FRAME_W, FRAME_H = 580, 435
@@ -23,7 +23,8 @@ playing       = False
 saving        = False
 total_frames  = 0
 current_frame = 0
-_seeking      = False          
+_seeking      = False
+_last_frame   = None
 
 status_q       = queue.Queue()
 save_progress_q = queue.Queue()
@@ -50,9 +51,10 @@ def _release_capture():
 
 def _open_video(path: str):
     """Open VideoCapture, read metadata, reset detection state."""
-    global cap, total_frames, current_frame
+    global cap, total_frames, current_frame, _last_frame
     _release_capture()
     detector.reset_state()
+    _last_frame = None
     cap = cv2.VideoCapture(path)
     if cap.isOpened():
         total_frames  = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -65,8 +67,30 @@ def _open_video(path: str):
 
 
 
+def _render_processed(frame):
+    """Run the selected pipeline stage on a BGR frame and update the output panel."""
+    try:
+        in_rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        processed = detector.process_image(in_rgb, view=view_var.get())
+        if processed is not None:
+            proc_small = _safe_resize(processed, (FRAME_W, FRAME_H))
+            if proc_small is not None:
+                tk_im = ImageTk.PhotoImage(Image.fromarray(proc_small))
+                lbl_proc.imgtk = tk_im
+                lbl_proc.configure(image=tk_im)
+    except Exception as e:
+        print("processing:", e, file=sys.stderr)
+        traceback.print_exc()
+
+
+def _on_view_change():
+    proc_header_var.set(f"🛣  {view_var.get()}")
+    if not playing and _last_frame is not None:
+        _render_processed(_last_frame)
+
+
 def update_frames():
-    global cap, playing, _last_time, _frame_count, _fps_disp, current_frame
+    global cap, playing, _last_time, _frame_count, _fps_disp, current_frame, _last_frame
 
     
     try:
@@ -131,19 +155,9 @@ def update_frames():
         except Exception as e:
             print("raw panel:", e, file=sys.stderr)
 
-    # processed panel 
-    try:
-        in_rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        processed = detector.process_image(in_rgb)
-        if processed is not None:
-            proc_small = _safe_resize(processed, (FRAME_W, FRAME_H))
-            if proc_small is not None:
-                tk_im = ImageTk.PhotoImage(Image.fromarray(proc_small))
-                lbl_proc.imgtk = tk_im
-                lbl_proc.configure(image=tk_im)
-    except Exception as e:
-        print("processing:", e, file=sys.stderr)
-        traceback.print_exc()
+    # processed panel
+    _last_frame = frame
+    _render_processed(frame)
 
 
     fname = os.path.basename(video_path)
@@ -315,9 +329,28 @@ def _build_settings(parent):
     for w in parent.winfo_children():
         w.destroy()
 
-    # header
+    # pipeline view switcher
+    ttk.Label(parent, text="👁  Pipeline View",
+              style="SettingsHeader.TLabel").pack(pady=(14, 6))
+
+    view_grid = ttk.Frame(parent, style="Settings.TFrame")
+    view_grid.pack(fill="x", padx=12, pady=(0, 4))
+    for i, mode in enumerate(VIEW_MODES):
+        rb = ttk.Radiobutton(
+            view_grid,
+            text=mode,
+            value=mode,
+            variable=view_var,
+            command=_on_view_change,
+            style="Settings.TRadiobutton",
+        )
+        rb.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 8), pady=3)
+
+    ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=12, pady=10)
+
+    # settings header
     ttk.Label(parent, text="⚙  Detection Settings",
-              style="SettingsHeader.TLabel").pack(pady=(14, 8))
+              style="SettingsHeader.TLabel").pack(pady=(2, 8))
 
     for key, label, lo, hi, is_int in _PARAM_DEFS:
         row = ttk.Frame(parent, style="Settings.TFrame")
@@ -345,6 +378,8 @@ def _build_settings(parent):
                     val = round(raw, 3)
                     detector.params[k] = val
                     lbl.config(text=f"{val:.3f}")
+                if not playing and _last_frame is not None:
+                    _render_processed(_last_frame)
             return cb
 
         scl = ttk.Scale(row, from_=lo, to=hi, orient="horizontal",
@@ -363,7 +398,11 @@ def _build_settings(parent):
 def _reset_params(parent):
     detector.params.update(_DEFAULT_PARAMS)
     detector.reset_state()
+    view_var.set(VIEW_MODES[0])
+    proc_header_var.set(f"🛣  {VIEW_MODES[0]}")
     _build_settings(parent)
+    if not playing and _last_frame is not None:
+        _render_processed(_last_frame)
 
 
 
@@ -435,6 +474,14 @@ style.configure("Settings.TLabel",  background=SURFACE, foreground=SUBTEXT1,
 style.configure("SettingsHeader.TLabel", background=SURFACE, foreground=ACCENT2,
     font=("Segoe UI", 11, "bold"),
 )
+style.configure("Settings.TRadiobutton",
+    background=SURFACE, foreground=SUBTEXT1,
+    font=("Segoe UI", 9),
+)
+style.map("Settings.TRadiobutton",
+    background=[("active", SURFACE)],
+    foreground=[("selected", ACCENT), ("active", TEXT)],
+)
 
 # Video panel headers
 style.configure("PanelHeader.TLabel",
@@ -485,7 +532,8 @@ lbl_raw.pack()
 # Lane detection panel
 proc_col = ttk.Frame(panels_row)
 proc_col.pack(side="left", padx=(6, 0))
-ttk.Label(proc_col, text="🛣  Lane Detection", style="PanelHeader.TLabel").pack(anchor="w", pady=(0, 4))
+proc_header_var = tk.StringVar(value=f"🛣  {VIEW_MODES[0]}")
+ttk.Label(proc_col, textvariable=proc_header_var, style="PanelHeader.TLabel").pack(anchor="w", pady=(0, 4))
 lbl_proc = tk.Label(proc_col, bg="#000000", width=FRAME_W, height=FRAME_H)
 lbl_proc.pack()
 
@@ -540,6 +588,7 @@ settings_frame.bind(
     lambda e: _scr_canvas.configure(scrollregion=_scr_canvas.bbox("all")),
 )
 
+view_var = tk.StringVar(value=VIEW_MODES[0])
 _build_settings(settings_frame)
 
 

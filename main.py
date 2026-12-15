@@ -13,6 +13,8 @@ DEFAULT_PARAMS = {
     "smooth_alpha":      0.15,
 }
 
+VIEW_MODES = ("Final Overlay", "Color Mask", "Canny Edges", "ROI Masked")
+
 
 class LaneDetector:
     """Stateful lane-line detector with isolated parameters and smoothing state."""
@@ -29,16 +31,14 @@ class LaneDetector:
         self._left_fit = None
         self._right_fit = None
 
-    def _preprocess(self, image: np.ndarray) -> np.ndarray:
+    def _preprocess_stages(self, image: np.ndarray):
         """
-        Return a binary edge image robust to shadows and low light.
+        Compute intermediate preprocessing outputs for debugging and detection.
 
-        Strategy
-        1. CLAHE on the L channel (Lab colour space) to equalise brightness and
-           lift detail from shadowed regions.
-        2. White mask  — grayscale >= 195 after enhancement.
-        3. Yellow mask — HSV with relaxed saturation floor (works in dim light).
-        4. Combine, blur, Canny.
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            (color_mask_rgb, edges)
         """
         p = self.params
 
@@ -62,12 +62,27 @@ class LaneDetector:
 
         # 4. Combine and edge-detect
         combined = cv2.bitwise_or(white_mask, yellow_mask)
+        color_mask_rgb = cv2.bitwise_and(enhanced, enhanced, mask=combined)
         masked_gray = cv2.bitwise_and(gray, combined)
 
         k = int(p["blur_kernel"])
         k = k if k % 2 == 1 else k + 1  # force odd
         blurred = cv2.GaussianBlur(masked_gray, (k, k), 0)
         edges = cv2.Canny(blurred, int(p["canny_low"]), int(p["canny_high"]))
+        return color_mask_rgb, edges
+
+    def _preprocess(self, image: np.ndarray) -> np.ndarray:
+        """
+        Return a binary edge image robust to shadows and low light.
+
+        Strategy
+        1. CLAHE on the L channel (Lab colour space) to equalise brightness and
+           lift detail from shadowed regions.
+        2. White mask  — grayscale >= 195 after enhancement.
+        3. Yellow mask — HSV with relaxed saturation floor (works in dim light).
+        4. Combine, blur, Canny.
+        """
+        _, edges = self._preprocess_stages(image)
         return edges
 
     def _fit_poly(self, pts, prev_fit):
@@ -90,21 +105,37 @@ class LaneDetector:
         alpha = float(self.params["smooth_alpha"])
         return (1.0 - alpha) * prev_fit + alpha * fit
 
-    def process_image(self, image: np.ndarray) -> np.ndarray:
+    def process_image(self, image: np.ndarray, view: str = "Final Overlay") -> np.ndarray:
         """
         Parameters
         ----------
         image : np.ndarray  — RGB, uint8
+        view : str          — One of VIEW_MODES ("Final Overlay", "Color Mask",
+                              "Canny Edges", "ROI Masked").
 
         Returns
         -------
-        np.ndarray  — RGB, uint8  with lane overlay drawn on top.
-                      Falls back to the original frame if detection fails.
+        np.ndarray  — RGB, uint8  for the requested pipeline stage.
+                      In "Final Overlay" mode, falls back to the original frame
+                      if lane fitting fails.
         """
+        if view not in VIEW_MODES:
+            raise ValueError(f"Unknown view mode {view!r}; expected one of {VIEW_MODES}")
+
         p = self.params
 
-        edges = self._preprocess(image)
-        roi = _apply_roi(edges, _roi_vertices(image.shape))
+        color_mask_rgb, edges = self._preprocess_stages(image)
+        if view == "Color Mask":
+            return color_mask_rgb
+        if view == "Canny Edges":
+            return cv2.cvtColor(edges, cv2.COLOR_GRAY2RGB)
+
+        vertices = _roi_vertices(image.shape)
+        roi = _apply_roi(edges, vertices)
+        if view == "ROI Masked":
+            roi_rgb = cv2.cvtColor(roi, cv2.COLOR_GRAY2RGB)
+            cv2.polylines(roi_rgb, vertices, True, (0, 210, 90), 2, cv2.LINE_AA)
+            return roi_rgb
 
         lines = cv2.HoughLinesP(
             roi,
@@ -279,9 +310,9 @@ def reset_state():
     _default_detector.reset_state()
 
 
-def process_image(image: np.ndarray) -> np.ndarray:
+def process_image(image: np.ndarray, view: str = "Final Overlay") -> np.ndarray:
     """Process a single RGB frame using the default module-level detector."""
-    return _default_detector.process_image(image)
+    return _default_detector.process_image(image, view=view)
 
 
 
